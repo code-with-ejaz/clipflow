@@ -46,9 +46,9 @@ class InputManager:
         No full video file is ever downloaded by this path.
         """
         result = nodownload.fetch_metadata_and_subs(url, job_id, language=language)
-        video_url, audio_url = nodownload.get_stream_urls(url)
-        result["video_url"] = video_url
-        result["audio_url"] = audio_url
+        resolved = nodownload.get_stream_urls(url)
+        result["video_url"] = resolved["video_url"]
+        result["audio_url"] = resolved["audio_url"]
         return result
 
     @staticmethod

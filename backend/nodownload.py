@@ -15,6 +15,9 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
@@ -246,9 +249,11 @@ def fetch_metadata_and_subs(url: str, job_id: str, language: str = "auto") -> Di
     return {"metadata": metadata, "words": words, "vtt_path": vtt_path}
 
 
-def get_stream_urls(url: str) -> Tuple[str, str]:
-    """Return direct (video, audio) stream URLs via yt-dlp -g (no download).
-    Prefers AVC itag 299 (1080p) over AV1 so ffmpeg can decode it cheaply."""
+def get_stream_urls(url: str) -> Dict[str, Any]:
+    """Return direct (video, audio) stream URLs via yt-dlp (no download),
+    plus the chosen format dicts (needed for headers and DASH fragments).
+    Prefers AVC itag 299 (1080p) over AV1 so ffmpeg can decode it cheaply.
+    Returns {"video_url", "audio_url", "video_fmt", "audio_fmt"}."""
     ydl_opts = {
         **BASE_YDL_OPTS,
         "format": "299+bestaudio/bestvideo[height<=1080][vcodec^=avc]+bestaudio/best[height<=1080]",
@@ -268,36 +273,41 @@ def get_stream_urls(url: str) -> Tuple[str, str]:
         raise RuntimeError(f"Could not resolve stream URLs for this video: {last_err}")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         formats = info.get("formats") or []
-        video_url = audio_url = None
+        video_fmt = audio_fmt = None
         # Prefer itag 299 video, then any AVC video <=1080p.
         for fmt in formats:
             if fmt.get("vcodec") not in (None, "none") and fmt.get("acodec") == "none":
                 if fmt.get("format_id") == "299":
-                    video_url = fmt["url"]
+                    video_fmt = fmt
                     break
-        if not video_url:
+        if not video_fmt:
             for fmt in formats:
                 vcodec = fmt.get("vcodec") or ""
                 if vcodec.startswith("avc") and fmt.get("acodec") == "none" and (fmt.get("height") or 0) <= 1080:
-                    if video_url is None or (fmt.get("height") or 0) > 0:
-                        video_url = fmt["url"]
+                    if video_fmt is None or (fmt.get("height") or 0) > 0:
+                        video_fmt = fmt
         for fmt in formats:
             if fmt.get("acodec") not in (None, "none") and fmt.get("vcodec") == "none":
-                audio_url = fmt["url"]
+                audio_fmt = fmt
                 break
-        if not video_url or not audio_url:
+        if not video_fmt or not audio_fmt:
             # Fallback: let yt-dlp resolve the combined format itself.
             req = info.get("requested_formats") or []
             for fmt in req:
-                if fmt.get("vcodec") not in (None, "none") and not video_url:
-                    video_url = fmt["url"]
-                if fmt.get("acodec") not in (None, "none") and not audio_url:
-                    audio_url = fmt["url"]
-        if not video_url:
+                if fmt.get("vcodec") not in (None, "none") and not video_fmt:
+                    video_fmt = fmt
+                if fmt.get("acodec") not in (None, "none") and not audio_fmt:
+                    audio_fmt = fmt
+        if not video_fmt:
             raise RuntimeError("Could not resolve a video stream URL for this video.")
-        if not audio_url:
+        if not audio_fmt:
             raise RuntimeError("Could not resolve an audio stream URL for this video.")
-        return video_url, audio_url
+        return {
+            "video_url": video_fmt["url"],
+            "audio_url": audio_fmt["url"],
+            "video_fmt": video_fmt,
+            "audio_fmt": audio_fmt,
+        }
 
 
 def _clean_stderr(stderr: str) -> str:
@@ -308,6 +318,19 @@ def _clean_stderr(stderr: str) -> str:
     return clean.strip()[-500:]
 
 
+def _headers_arg(headers: Optional[Dict[str, str]]) -> List[str]:
+    """Format a headers dict for ffmpeg's -headers option (one
+    'Key: Value\\r\\n' line per header). These are the same headers yt-dlp
+    itself would send for this format, so the request looks identical to
+    yt-dlp's own download."""
+    if not headers:
+        return []
+    text = "".join(
+        f"{k}: {v}\r\n" for k, v in headers.items() if isinstance(v, str)
+    )
+    return ["-headers", text] if text else []
+
+
 def fetch_range(
     video_url: str,
     audio_url: str,
@@ -315,16 +338,20 @@ def fetch_range(
     end: float,
     out_path: Path,
     pad: float = 2.0,
+    headers: Optional[Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]]]] = None,
 ) -> Path:
     """Fetch ONLY [start, end] (+pad each side) from the stream URLs,
     stream-copy (no re-encode). Returns the range file path."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dur = end - start
     fetch_start = max(start - pad, 0.0)
+    video_headers, audio_headers = headers or (None, None)
     cmd = [
         settings.ffmpeg_binary, "-y", "-v", "error",
-        "-ss", f"{fetch_start:.2f}", "-i", video_url,
-        "-ss", f"{fetch_start:.2f}", "-i", audio_url,
+        "-ss", f"{fetch_start:.2f}",
+        *_headers_arg(video_headers), "-i", video_url,
+        "-ss", f"{fetch_start:.2f}",
+        *_headers_arg(audio_headers), "-i", audio_url,
         "-t", f"{dur + 2 * pad:.2f}",
         "-map", "0:v", "-map", "1:a",
         "-c", "copy", str(out_path),
@@ -339,25 +366,166 @@ def fetch_range(
     return out_path
 
 
+def _http_get_bytes(url: str, headers: Optional[Dict[str, str]], timeout: int = 120) -> bytes:
+    """GET a URL with plain Python urllib — the same HTTP stack yt-dlp
+    uses for extraction, so it behaves like yt-dlp's own download, not
+    like ffmpeg's separate HTTP client. Retries a few times. Never puts
+    the URL in the error message (it is a signed URL)."""
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(url, headers=hdrs, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < 3:
+                time.sleep(2 * attempt)
+    raise RuntimeError(f"fragment download failed: {last_err}")
+
+
+def _fragment_url(fragment: Dict[str, Any], fmt: Dict[str, Any]) -> str:
+    """A DASH fragment has 'url', or 'path' resolved against the format's
+    fragment_base_url."""
+    if fragment.get("url"):
+        return fragment["url"]
+    base = fmt.get("fragment_base_url") or ""
+    return urllib.parse.urljoin(base, fragment.get("path") or "")
+
+
+def _select_fragments(
+    fragments: List[Dict[str, Any]], fetch_start: float, fetch_end: float
+) -> Tuple[Optional[str], List[Tuple[Dict[str, Any], float]], float]:
+    """Pick the DASH fragments covering [fetch_start, fetch_end].
+
+    yt-dlp's DASH formats list the initialization segment FIRST (a URL
+    with no duration), then media segments in time order, each with a
+    'duration' in seconds. Returns (init_url, [(fragment, seg_start)],
+    first_media_start). Raises if the fragments carry no timing info."""
+    frags = fragments() if callable(fragments) else list(fragments or [])
+    init_url = None
+    media: List[Dict[str, Any]] = []
+    for f in frags:
+        if f.get("duration") is None and init_url is None and not media:
+            init_url = f.get("url") or f.get("path")
+            continue
+        media.append(f)
+    if not media or any(f.get("duration") is None for f in media):
+        raise RuntimeError("DASH fragments carry no timing info, cannot select by time.")
+    selected: List[Tuple[Dict[str, Any], float]] = []
+    first_start = fetch_start
+    t = 0.0
+    for f in media:
+        dur = float(f["duration"])
+        if t + dur > fetch_start and t < fetch_end:
+            if not selected:
+                first_start = t
+            selected.append((f, t))
+        t += dur
+    if not selected:
+        raise RuntimeError("No DASH fragments cover the requested time range.")
+    return init_url, selected, first_start
+
+
+def _download_fragments(
+    fmt: Dict[str, Any], fetch_start: float, fetch_end: float, out_path: Path
+) -> float:
+    """Download the DASH fragments for one format covering [fetch_start,
+    fetch_end] and concatenate init + media segments into out_path.
+    Returns the start time of the first media fragment downloaded, so the
+    caller can seek to fetch_start inside the concatenated file."""
+    fragments = fmt.get("fragments")
+    if not fragments:
+        raise RuntimeError("No DASH fragments available for this format.")
+    init_url, selected, first_start = _select_fragments(fragments, fetch_start, fetch_end)
+    if not init_url:
+        raise RuntimeError("DASH format has no initialization segment.")
+    if init_url.startswith("http"):
+        init_full = init_url
+    else:
+        init_full = urllib.parse.urljoin(fmt.get("fragment_base_url") or "", init_url)
+    headers = fmt.get("http_headers") or {}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "wb") as fh:
+        fh.write(_http_get_bytes(init_full, headers))
+        for frag, _seg_start in selected:
+            fh.write(_http_get_bytes(_fragment_url(frag, fmt), headers))
+    if out_path.stat().st_size < 1000:
+        raise RuntimeError("Fragment download produced no usable data.")
+    return first_start
+
+
+def fetch_range_fragments(
+    video_fmt: Dict[str, Any],
+    audio_fmt: Dict[str, Any],
+    start: float,
+    end: float,
+    out_path: Path,
+    pad: float = 2.0,
+) -> Path:
+    """Fetch ONLY [start, end] (+pad) by downloading the DASH fragments
+    for that time window through yt-dlp's own HTTP stack (plain GETs, no
+    Range header, same headers as yt-dlp's download), then cutting the
+    exact window locally with ffmpeg. Used when ffmpeg cannot open the
+    stream URLs directly (403 even after a refresh). Only the fragments
+    in the window are fetched — never the whole video."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = end - start
+    fetch_start = max(start - pad, 0.0)
+    fetch_end = fetch_start + dur + 2 * pad
+    v_tmp = out_path.with_name(out_path.stem + "_v.frag")
+    a_tmp = out_path.with_name(out_path.stem + "_a.frag")
+    try:
+        v_first = _download_fragments(video_fmt, fetch_start, fetch_end, v_tmp)
+        a_first = _download_fragments(audio_fmt, fetch_start, fetch_end, a_tmp)
+        cmd = [
+            settings.ffmpeg_binary, "-y", "-v", "error",
+            "-ss", f"{fetch_start - v_first:.2f}", "-i", str(v_tmp),
+            "-ss", f"{fetch_start - a_first:.2f}", "-i", str(a_tmp),
+            "-t", f"{dur + 2 * pad:.2f}",
+            "-map", "0:v", "-map", "1:a",
+            "-c", "copy", str(out_path),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(f"local fragment merge failed: {_clean_stderr(r.stderr)}")
+    finally:
+        for tmp in (v_tmp, a_tmp):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if not out_path.exists() or out_path.stat().st_size < 1000:
+        raise RuntimeError(f"Fragment fetch produced no usable file for {start:.1f}-{end:.1f}s.")
+    return out_path
+
+
 class _UrlStore:
-    """Holds the current (video, audio) stream URLs and refreshes them on
-    demand. YouTube's signed stream URLs go stale (ffmpeg gets 403
-    Forbidden) if too much time passes between resolving them and using
-    them, or if the network address changes, so they are resolved fresh
-    immediately before the range fetch and refreshed on a 403."""
+    """Holds the current (video, audio) stream URLs and format dicts and
+    refreshes them on demand. YouTube's signed stream URLs go stale
+    (ffmpeg gets 403 Forbidden) if too much time passes between resolving
+    them and using them, or if the network address changes, so they are
+    resolved fresh immediately before the range fetch and refreshed on
+    a 403."""
 
     def __init__(self, url: str):
         self._url = url
         self._lock = threading.Lock()
-        self.video_url, self.audio_url = get_stream_urls(url)
+        self._resolved = get_stream_urls(url)
 
     def refresh(self) -> None:
         with self._lock:
-            self.video_url, self.audio_url = get_stream_urls(self._url)
+            self._resolved = get_stream_urls(self._url)
 
     def pair(self) -> Tuple[str, str]:
         with self._lock:
-            return self.video_url, self.audio_url
+            return self._resolved["video_url"], self._resolved["audio_url"]
+
+    def formats(self) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        with self._lock:
+            return self._resolved["video_fmt"], self._resolved["audio_fmt"]
 
 
 def fetch_ranges_parallel(
@@ -372,21 +540,42 @@ def fetch_ranges_parallel(
     never reuse URLs resolved minutes earlier (e.g. during subtitle
     fetching), because YouTube rejects stale signed URLs with 403. If a
     range fetch still gets a 403, the URLs are refreshed once and that
-    range is retried."""
+    range is retried; if ffmpeg still cannot open them, the range is
+    fetched as DASH fragments through yt-dlp's own HTTP stack instead
+    (plain GETs, same headers as yt-dlp's download)."""
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     store = _UrlStore(url)
 
     def _one(m: Dict[str, Any]) -> Path:
         out = DOWNLOADS_DIR / f"{job_id}_range{m['clip_index']}.mp4"
         video_url, audio_url = store.pair()
+        video_fmt, audio_fmt = store.formats()
+        headers = (video_fmt.get("http_headers"), audio_fmt.get("http_headers"))
         try:
-            return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out)
+            return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out, headers=headers)
         except RuntimeError as e:
-            if "403" in str(e) or "Forbidden" in str(e):
-                store.refresh()
-                video_url, audio_url = store.pair()
-                return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out)
-            raise
+            if "403" not in str(e) and "Forbidden" not in str(e):
+                raise
+            store.refresh()
+            video_url, audio_url = store.pair()
+            video_fmt, audio_fmt = store.formats()
+            headers = (video_fmt.get("http_headers"), audio_fmt.get("http_headers"))
+            try:
+                return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out, headers=headers)
+            except RuntimeError as e2:
+                # ffmpeg still cannot open the stream (403 or anything
+                # else): fetch the DASH fragments through yt-dlp's own
+                # HTTP stack instead — a different fetch method, so it
+                # can succeed where ffmpeg's HTTP client cannot.
+                try:
+                    return fetch_range_fragments(video_fmt, audio_fmt, m["start_time"], m["end_time"], out)
+                except RuntimeError as e3:
+                    raise RuntimeError(
+                        f"Range fetch failed for {m['start_time']:.1f}-{m['end_time']:.1f}s: "
+                        "YouTube refused the stream (403) even after refreshing the links, "
+                        f"and the fragment download also failed ({e3}). "
+                        "Check the video is public and playable, then retry the job."
+                    ) from e3
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_one, moments))

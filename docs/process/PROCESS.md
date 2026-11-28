@@ -207,6 +207,17 @@ frontend (`frontend/dist`) has zero hits.
   could not run from this server at fix time — this VM's egress IP was
   bot-gated by YouTube ("Sign in to confirm you're not a bot"), a known
   intermittent issue unrelated to the fix.
+- **403 came back on the user's machine even after the refresh (fixed
+  2026-11-28):** the retry ran but the fresh links were refused too, so
+  the problem was not staleness — ffmpeg's own HTTP client could not open
+  the links on that machine. Fix: (1) ffmpeg now sends the same headers
+  yt-dlp sends for the format; (2) if ffmpeg still fails, the range is
+  fetched as DASH fragments through yt-dlp's own HTTP stack (plain GETs,
+  init segment + only the fragments in the time window, then the exact
+  window is cut locally with ffmpeg) — only the window's fragments are
+  fetched, never the whole video. Verified end-to-end against a locally
+  served DASH stream with both ffmpeg attempts forced to 403: correct
+  14.2s range file with video + audio.
 
 ---
 
