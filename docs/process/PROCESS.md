@@ -242,6 +242,18 @@ frontend (`frontend/dist`) has zero hits.
   server that returns 403 only to ffmpeg's own user-agent: both ffmpeg
   attempts fail, the fragment fallback fails, and the proxy fetch
   produces the correct range file.
+- **Still 403 on the user's machine, all fetch methods (fixed
+  2026-11-28):** the video is a normal public video (Techno Gamerz,
+  'TREASURE HUNTING IN THE OCEAN GONE WRONG! | GTA 6 GAMEPLAY #4',
+  1:29:56, 12.2M views), so it is not restricted — but YouTube refuses
+  anonymous media fetches from that machine while the player API and
+  subtitles work. Fix: ClipFlow now uses the user's signed-in browser
+  YouTube cookies (Chrome/Edge/Brave/Chromium/Firefox, probed once and
+  cached) for every yt-dlp call, so the stream links come from an
+  authenticated session instead of an anonymous one; when no browser has
+  YouTube cookies it falls back to anonymous exactly as before. Verified
+  by unit test (fake cookie jar) plus the full selection/fragment/proxy
+  suites.
 
 ---
 

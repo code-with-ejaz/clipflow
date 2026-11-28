@@ -39,6 +39,46 @@ BASE_YDL_OPTS: Dict[str, Any] = {
     "retries": 3,
 }
 
+# YouTube sometimes refuses anonymous media fetches (403) from a machine
+# even though the player API and subtitles work — the media servers want
+# a signed-in session. The browser the user watches YouTube in already
+# has that session, so use its cookies when available. Probed once and
+# cached; when no browser has YouTube cookies this is False and yt-dlp
+# runs exactly as before (anonymous).
+_COOKIES_BROWSER: Optional[Any] = None
+
+
+def _cookies_browser() -> Optional[str]:
+    global _COOKIES_BROWSER
+    if _COOKIES_BROWSER is not None:
+        return _COOKIES_BROWSER or None
+    _COOKIES_BROWSER = False
+    try:
+        from yt_dlp.cookies import extract_cookies_from_browser
+    except Exception:
+        return None
+    for name in ("chrome", "edge", "brave", "chromium", "firefox"):
+        try:
+            jar = extract_cookies_from_browser(name)
+            if any("youtube" in (getattr(c, "domain", "") or "") for c in jar):
+                _COOKIES_BROWSER = name
+                return name
+        except Exception:
+            continue
+    return None
+
+
+def _ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """BASE_YDL_OPTS plus the user's browser YouTube cookies when a
+    signed-in browser is available (fixes anonymous 403s on media)."""
+    opts = dict(BASE_YDL_OPTS)
+    browser = _cookies_browser()
+    if browser:
+        opts["cookiesfrombrowser"] = (browser,)
+    if extra:
+        opts.update(extra)
+    return opts
+
 HYPE = {
     "wow", "crazy", "insane", "bro", "oh", "what", "damn", "holy",
     "god", "way", "let's", "go", "yeah", "look", "wait", "stop",
@@ -192,15 +232,14 @@ def fetch_metadata_and_subs(url: str, job_id: str, language: str = "auto") -> Di
     SUBTITLES_DIR.mkdir(parents=True, exist_ok=True)
     sub_base = str(SUBTITLES_DIR / f"{job_id}")
     lang = None if language in (None, "", "auto") else language
-    ydl_opts = {
-        **BASE_YDL_OPTS,
+    ydl_opts = _ydl_opts({
         "skip_download": True,
         "writeautomaticsub": True,
         "writesubtitles": True,
         "subtitleslangs": [lang] if lang else ["en.*", "en"],
         "subtitlesformat": "vtt/best",
         "outtmpl": sub_base,
-    }
+    })
     # YouTube intermittently gates this egress IP with a "sign in to
     # confirm you're not a bot" check, then lets the next identical request
     # through, so retry a few times before giving up. Both calls below are
@@ -299,10 +338,9 @@ def get_stream_urls(url: str) -> Dict[str, Any]:
     Returns {"video_url", "audio_url", "video_fmt", "audio_fmt",
     "video_fmt_frag", "audio_fmt_frag"} — the *_frag formats are the ones
     with timed DASH fragments, used only by the fragment fallback."""
-    ydl_opts = {
-        **BASE_YDL_OPTS,
+    ydl_opts = _ydl_opts({
         "format": "299+bestaudio/bestvideo[height<=1080][vcodec^=avc]+bestaudio/best[height<=1080]",
-    }
+    })
     info = None
     last_err = None
     for attempt in range(1, 4):
@@ -872,8 +910,9 @@ def fetch_ranges_parallel(
                             f"Range fetch failed for {m['start_time']:.1f}-{m['end_time']:.1f}s: "
                             "YouTube refused the stream (403) even after refreshing the links, "
                             f"the fragment download failed ({e3}), and the proxy fetch failed ({e4}). "
-                            "YouTube is blocking video downloads from this network right now — "
-                            "try a VPN or a different network, then retry the job."
+                            "YouTube is refusing downloads from this machine even though the video "
+                            "is public — make sure you are signed in to YouTube in Chrome or Edge "
+                            "and retry, or try a VPN / different network, then retry the job."
                         ) from e4
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
