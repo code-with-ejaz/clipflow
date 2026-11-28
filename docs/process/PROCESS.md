@@ -254,6 +254,15 @@ frontend (`frontend/dist`) has zero hits.
   YouTube cookies it falls back to anonymous exactly as before. Verified
   by unit test (fake cookie jar) plus the full selection/fragment/proxy
   suites.
+- **Still 403 even signed in to Chrome and Edge (fixed 2026-11-28):**
+  the browser cookie store cannot always be read (Chrome's app-bound
+  encryption), so the cookie probe silently fell back to anonymous.
+  Fix: ClipFlow now also accepts a `cookies.txt` file (Netscape format,
+  exported with the 'Get cookies.txt LOCALLY' extension) placed in the
+  ClipFlow folder — it wins over the browser store — and it prints a
+  `[cookies]` line in the server log saying which source it used, or
+  that none was found, so a silent fallback is visible. The final error
+  now points at that log line and the cookies.txt step.
 
 ---
 

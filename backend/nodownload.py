@@ -68,13 +68,46 @@ def _cookies_browser() -> Optional[str]:
     return None
 
 
+def _cookies_file() -> Optional[str]:
+    """A cookies.txt file (Netscape format, exported from the browser
+    with the 'Get cookies.txt LOCALLY' extension) is the most reliable
+    way to pass a signed-in YouTube session: it works even when the
+    browser's own cookie store cannot be read (Chrome's app-bound
+    encryption). Looked for in the project root, the working directory,
+    and CLIPFLOW_COOKIES_FILE."""
+    import os
+    candidates = []
+    env = os.environ.get("CLIPFLOW_COOKIES_FILE")
+    if env:
+        candidates.append(env)
+    here = Path(__file__).resolve()
+    candidates.append(str(here.parent.parent / "cookies.txt"))
+    candidates.append(str(Path.cwd() / "cookies.txt"))
+    for c in candidates:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
 def _ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """BASE_YDL_OPTS plus the user's browser YouTube cookies when a
-    signed-in browser is available (fixes anonymous 403s on media)."""
+    """BASE_YDL_OPTS plus the user's signed-in YouTube session when one
+    is available (fixes anonymous 403s on media). A cookies.txt file
+    wins over the browser store, because the browser store cannot always
+    be read. Prints which source is used so it is visible in the server
+    log; when neither is available yt-dlp runs anonymous as before."""
     opts = dict(BASE_YDL_OPTS)
-    browser = _cookies_browser()
-    if browser:
-        opts["cookiesfrombrowser"] = (browser,)
+    cfile = _cookies_file()
+    if cfile:
+        opts["cookiefile"] = cfile
+        print(f"[cookies] using cookies.txt: {cfile}", flush=True)
+    else:
+        browser = _cookies_browser()
+        if browser:
+            opts["cookiesfrombrowser"] = (browser,)
+            print(f"[cookies] using {browser} browser cookies", flush=True)
+        else:
+            print("[cookies] no YouTube cookies found (no cookies.txt, "
+                  "no signed-in browser) — running anonymous", flush=True)
     if extra:
         opts.update(extra)
     return opts
@@ -911,8 +944,11 @@ def fetch_ranges_parallel(
                             "YouTube refused the stream (403) even after refreshing the links, "
                             f"the fragment download failed ({e3}), and the proxy fetch failed ({e4}). "
                             "YouTube is refusing downloads from this machine even though the video "
-                            "is public — make sure you are signed in to YouTube in Chrome or Edge "
-                            "and retry, or try a VPN / different network, then retry the job."
+                            "is public. Check the server log for the '[cookies]' line: if it says "
+                            "no cookies were found, export your YouTube cookies with the 'Get "
+                            "cookies.txt LOCALLY' browser extension, save the file as cookies.txt "
+                            "in the ClipFlow folder, and retry. Otherwise try a VPN / different "
+                            "network, then retry the job."
                         ) from e4
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
