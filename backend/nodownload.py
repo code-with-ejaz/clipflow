@@ -249,11 +249,54 @@ def fetch_metadata_and_subs(url: str, job_id: str, language: str = "auto") -> Di
     return {"metadata": metadata, "words": words, "vtt_path": vtt_path}
 
 
+def _client_param(url: str) -> Optional[str]:
+    """The `c` (client) parameter of a YouTube stream URL, e.g. ANDROID,
+    WEB, TVHTML5, VISIONOS. Clients ANDROID / WEB / IOS / MWEB require a
+    proof-of-origin token (PoToken) to fetch their media, and that token
+    does not always work outside yt-dlp's own downloader; TVHTML5 and
+    VISIONOS do not require one, so their URLs are the most likely to
+    open in ffmpeg."""
+    try:
+        return urllib.parse.parse_qs(urllib.parse.urlparse(url).query).get("c", [None])[0]
+    except Exception:
+        return None
+
+
+def _pot_free(url: Optional[str]) -> bool:
+    return _client_param(url or "") in ("TVHTML5", "VISIONOS")
+
+
+def _fragments_list(fmt: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Materialize a format's DASH fragments (a list, a LazyList, or a
+    callable returning one) into a plain list; [] when there are none."""
+    frags = fmt.get("fragments")
+    if frags is None:
+        return []
+    try:
+        if callable(frags):
+            frags = frags()
+        return list(frags)
+    except Exception:
+        return []
+
+
+def _has_timed_fragments(fmt: Dict[str, Any]) -> bool:
+    """True when the format has DASH fragments with time durations (the
+    manifest-derived kind the fragment fallback needs). Byte-chunk
+    'dashy' fragments carry no durations and cannot be selected by time."""
+    frags = _fragments_list(fmt)
+    return len(frags) > 1 and any(f.get("duration") is not None for f in frags[1:])
+
+
 def get_stream_urls(url: str) -> Dict[str, Any]:
     """Return direct (video, audio) stream URLs via yt-dlp (no download),
     plus the chosen format dicts (needed for headers and DASH fragments).
     Prefers AVC itag 299 (1080p) over AV1 so ffmpeg can decode it cheaply.
-    Returns {"video_url", "audio_url", "video_fmt", "audio_fmt"}."""
+    Among equal candidates it prefers URLs from PoToken-free clients
+    (TVHTML5/VISIONOS), whose media opens in ffmpeg without a token.
+    Returns {"video_url", "audio_url", "video_fmt", "audio_fmt",
+    "video_fmt_frag", "audio_fmt_frag"} — the *_frag formats are the ones
+    with timed DASH fragments, used only by the fragment fallback."""
     ydl_opts = {
         **BASE_YDL_OPTS,
         "format": "299+bestaudio/bestvideo[height<=1080][vcodec^=avc]+bestaudio/best[height<=1080]",
@@ -273,23 +316,32 @@ def get_stream_urls(url: str) -> Dict[str, Any]:
         raise RuntimeError(f"Could not resolve stream URLs for this video: {last_err}")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         formats = info.get("formats") or []
+
+        def _best(cands: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            """Prefer PoToken-free client URLs, then keep yt-dlp's order."""
+            if not cands:
+                return None
+            for c in cands:
+                if _pot_free(c.get("url")):
+                    return c
+            return cands[0]
+
         video_fmt = audio_fmt = None
         # Prefer itag 299 video, then any AVC video <=1080p.
-        for fmt in formats:
-            if fmt.get("vcodec") not in (None, "none") and fmt.get("acodec") == "none":
-                if fmt.get("format_id") == "299":
-                    video_fmt = fmt
-                    break
+        cands = [f for f in formats
+                 if f.get("vcodec") not in (None, "none") and f.get("acodec") == "none"
+                 and f.get("format_id") == "299"]
+        video_fmt = _best(cands)
         if not video_fmt:
-            for fmt in formats:
-                vcodec = fmt.get("vcodec") or ""
-                if vcodec.startswith("avc") and fmt.get("acodec") == "none" and (fmt.get("height") or 0) <= 1080:
-                    if video_fmt is None or (fmt.get("height") or 0) > 0:
-                        video_fmt = fmt
-        for fmt in formats:
-            if fmt.get("acodec") not in (None, "none") and fmt.get("vcodec") == "none":
-                audio_fmt = fmt
-                break
+            cands = [f for f in formats
+                     if (f.get("vcodec") or "").startswith("avc")
+                     and f.get("acodec") == "none" and (f.get("height") or 0) <= 1080]
+            # Highest resolution first, PoToken-free first within it.
+            cands.sort(key=lambda f: (-(f.get("height") or 0), not _pot_free(f.get("url"))))
+            video_fmt = cands[0] if cands else None
+        audio_cands = [f for f in formats
+                       if f.get("acodec") not in (None, "none") and f.get("vcodec") == "none"]
+        audio_fmt = _best(audio_cands)
         if not video_fmt or not audio_fmt:
             # Fallback: let yt-dlp resolve the combined format itself.
             req = info.get("requested_formats") or []
@@ -302,11 +354,39 @@ def get_stream_urls(url: str) -> Dict[str, Any]:
             raise RuntimeError("Could not resolve a video stream URL for this video.")
         if not audio_fmt:
             raise RuntimeError("Could not resolve an audio stream URL for this video.")
+
+        # Fragment-capable formats (manifest-derived, timed DASH
+        # fragments) for the fragment fallback. These are often DIFFERENT
+        # entries from the direct-URL formats above: the direct-URL itag
+        # 299 from the player response carries no fragments at all.
+        def _frag_fmt(is_video: bool) -> Optional[Dict[str, Any]]:
+            pool = []
+            for f in formats:
+                if is_video:
+                    if f.get("vcodec") in (None, "none") or f.get("acodec") != "none":
+                        continue
+                    if not ((f.get("format_id") == "299") or
+                            ((f.get("vcodec") or "").startswith("avc") and (f.get("height") or 0) <= 1080)):
+                        continue
+                else:
+                    if f.get("acodec") in (None, "none") or f.get("vcodec") != "none":
+                        continue
+                if _has_timed_fragments(f):
+                    pool.append(f)
+            if not pool:
+                return None
+            # Prefer the same itag as the primary format, then PoToken-free.
+            primary_id = (video_fmt if is_video else audio_fmt).get("format_id")
+            same = [f for f in pool if f.get("format_id") == primary_id]
+            return _best(same) or _best(pool)
+
         return {
             "video_url": video_fmt["url"],
             "audio_url": audio_fmt["url"],
             "video_fmt": video_fmt,
             "audio_fmt": audio_fmt,
+            "video_fmt_frag": _frag_fmt(True),
+            "audio_fmt_frag": _frag_fmt(False),
         }
 
 
@@ -527,6 +607,10 @@ class _UrlStore:
         with self._lock:
             return self._resolved["video_fmt"], self._resolved["audio_fmt"]
 
+    def frag_formats(self) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        with self._lock:
+            return self._resolved.get("video_fmt_frag"), self._resolved.get("audio_fmt_frag")
+
 
 def fetch_ranges_parallel(
     url: str,
@@ -566,9 +650,15 @@ def fetch_ranges_parallel(
                 # ffmpeg still cannot open the stream (403 or anything
                 # else): fetch the DASH fragments through yt-dlp's own
                 # HTTP stack instead — a different fetch method, so it
-                # can succeed where ffmpeg's HTTP client cannot.
+                # can succeed where ffmpeg's HTTP client cannot. Use the
+                # fragment-capable (manifest-derived) formats when there
+                # are any; the direct-URL formats usually carry no
+                # fragments at all.
+                vf, af = store.frag_formats()
                 try:
-                    return fetch_range_fragments(video_fmt, audio_fmt, m["start_time"], m["end_time"], out)
+                    return fetch_range_fragments(
+                        vf or video_fmt, af or audio_fmt,
+                        m["start_time"], m["end_time"], out)
                 except RuntimeError as e3:
                     raise RuntimeError(
                         f"Range fetch failed for {m['start_time']:.1f}-{m['end_time']:.1f}s: "

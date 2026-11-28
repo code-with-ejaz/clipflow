@@ -218,6 +218,18 @@ frontend (`frontend/dist`) has zero hits.
   fetched, never the whole video. Verified end-to-end against a locally
   served DASH stream with both ffmpeg attempts forced to 403: correct
   14.2s range file with video + audio.
+- **Fragment fallback itself failed: 'No DASH fragments available'
+  (fixed 2026-11-28):** the direct-URL itag 299 from the player response
+  carries no fragments, so there was nothing for the fallback to fetch.
+  Root cause found in yt-dlp's client table: ANDROID/WEB/IOS/MWEB media
+  URLs require a proof-of-origin token (PoToken) that does not always
+  work outside yt-dlp's own downloader, while TVHTML5/VISIONOS URLs do
+  not need one. Fix: (1) the ffmpeg path now prefers PoToken-free client
+  URLs (TVHTML5/VISIONOS) among equal candidates; (2) the fragment
+  fallback now uses separate manifest-derived formats that actually carry
+  timed DASH fragments, instead of assuming the direct-URL format has
+  them. Verified with a synthetic formats list (no network) plus the
+  local DASH end-to-end test.
 
 ---
 
