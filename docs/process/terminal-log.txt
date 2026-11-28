@@ -1,0 +1,71 @@
+=== server status (port 8001) ===
+{"status":"ready","ffmpeg":{"installed":true,"binary":"/usr/bin/ffmpeg"},"gpu":{"cuda_available":false,"device":"CPU"},"models":{"captions":"YouTube subtitles (no-download heuristic pipeline)","face_tracking":"OpenCV Haar facecam detection"},"supported_formats":["9:16","16:9","1:1"],"default_target_duration":30}
+=== job job_9fc27c3ecf (first test) ===
+{
+    "id": "job_9fc27c3ecf",
+    "created_at": "2026-11-28T07:55:58.228658",
+    "updated_at": "2026-11-28T08:15:09.020567",
+    "status": "completed",
+    "progress": 100.0,
+    "current_stage": "Processing complete",
+    "source_type": "youtube",
+    "source_url": "https://youtu.be/kR8bhkVAgBY",
+    "source_filename": null,
+    "video_title": "iShowSpeed's First Time Playing GTA 6!",
+    "video_duration": 2090.0,
+    "video_metadata": {
+        "title": "iShowSpeed's First Time Playing GTA 6!",
+        "duration": 2090,
+        "channel": "SpeedUniverse",
+        "thumbnail": "https://i.ytimg.com/vi/kR8bhkVAgBY/hq720.jpg",
+        "description": "iShowSpeed's First Time Playing GTA 6!\n\nJOIN SPEED GANG - https://youtube.com/@SpeedUniverse\n\n#ishowspeed #gta6 #gta",
+        "webpage_url": "https://www.youtube.com/watch?v=kR8bhkVAgBY",
+        "width": 1920,
+        "height": 1080,
+        "vtt_path": "/home/hatch/workspace/clipflow/data/subtitles/job_9fc27c3ecf.en-orig.vtt",
+        "subs_fetch_seconds": 6.99,
+        "timings": {
+            "subs_fetch_s": 9.62,
+            "moment_pick_s": 1.21,
+            "range_fetch_s": 37.77,
+            "facecam_s": 35.43,
+            "render_s": 1065.17,
+            "total_s": 1150.39
+        }
+    },
+    "settings": {
+        "url": "https://youtu.be/kR8bhkVAgBY",
+        "target_duration": 30,
+        "aspect_ratio": "9:16",
+        "max_clips": 3,
+        "enable_captions": true,
+        "caption_style": "dynamic_highlight",
+        "language": "auto",
+        "model_size": "base",
+        "pip_position": "bottom_right"
+    },
+    "error_message": null,
+    "clips": [
+        {
+            "id": "job_9fc27c3ecf_clip_3_3150e4",
+            "job_id": "job_9fc27c3ecf",
+            "clip_index": 3,
+            "title": "looks kind of [ __ ] dude.",
+            "hook_headline": "looks kind of [ __ ] dude.",
+            "rationale": "Caption heuristic score 86.5 (59s window); facecam PiP: yes (bottom_left).",
+            "start_time": 1975.43,
+            "end_time": 2034.88,
+            "duration": 59.45,
+            "viral_score": 86.5,
+            "score_breakdown": {
+                "heuristic_caption_score": 86.5,
+                "speech_density": 3.16
+            },
+=== branding grep (must show only README attribution) ===
+./README.md:*Based on NextRise Clipper AI (Apache 2.0).*
+grep: ./docs/process/terminal-log.txt: input file is also the output
+=== file sizes: full video vs fetched ===
+full video (from stream clen): 1,283,587,646 bytes = 1284 MB
+105M	data/downloads
+109M	data/clips
+528K	data/subtitles
