@@ -186,6 +186,14 @@ frontend (`frontend/dist`) has zero hits.
 - **PiP vs the stream's own subtitles:** if the source stream burns its own
   subtitles at the very bottom, a bottom PiP can cover part of them (see
   clip 3). Picking a top PiP position avoids it.
+- **First install failed on Python 3.10 (fixed 2026-11-28):** the first
+  user install failed because `requirements.txt` pinned fastapi 0.165.0,
+  websockets 17.4, python-multipart 0.0.34 and yt-dlp 2026.11.23 — all of
+  which require Python >=3.11. Pinned to the newest Python 3.10-compatible
+  versions instead (fastapi 0.162.5, websockets 16.1, python-multipart
+  0.0.32, yt-dlp 2025.12.08); verified by PyPI metadata + a pip dry-run
+  targeting Python 3.10 + a clean venv install. The same pins work on
+  Python 3.11+ too.
 
 ---
 

@@ -1,13 +1,17 @@
 # ClipFlow - API & Web Server
-fastapi==0.165.0
+# NOTE (2026-11-28): several pins are held at the newest versions that still
+# support Python 3.10. Newer releases require Python >=3.11 and fail to
+# install on a Python 3.10 machine (fastapi 0.162.6+, websockets 17+,
+# python-multipart 0.0.33+, yt-dlp 2026.x). Python 3.10+ is supported.
+fastapi==0.162.5
 uvicorn[standard]==0.54.0
-websockets==17.4
-python-multipart==0.0.34
+websockets==16.1
+python-multipart==0.0.32
 aiofiles==25.1.0
 pydantic==2.14.4
 
 # YouTube metadata / subtitles / stream URLs (no full download)
-yt-dlp==2026.11.23
+yt-dlp==2025.12.08
 # Lets yt-dlp impersonate a real browser TLS fingerprint (YouTube bot-checks)
 curl-cffi==0.17.0
 
