@@ -13,6 +13,7 @@ import html
 import json
 import re
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -299,6 +300,14 @@ def get_stream_urls(url: str) -> Tuple[str, str]:
         return video_url, audio_url
 
 
+def _clean_stderr(stderr: str) -> str:
+    """ffmpeg echoes the signed stream URL in its errors; never log it.
+    Redact any URL, keep only the short reason (e.g. 'Server returned
+    403 Forbidden')."""
+    clean = re.sub(r"https?://\S+", "<stream-url>", stderr or "")
+    return clean.strip()[-500:]
+
+
 def fetch_range(
     video_url: str,
     audio_url: str,
@@ -322,25 +331,62 @@ def fetch_range(
     ]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
-        raise RuntimeError(f"Range fetch failed for {start:.1f}-{end:.1f}s: {r.stderr[-1000:]}")
+        raise RuntimeError(
+            f"Range fetch failed for {start:.1f}-{end:.1f}s: {_clean_stderr(r.stderr)}"
+        )
     if not out_path.exists() or out_path.stat().st_size < 1000:
         raise RuntimeError(f"Range fetch produced no usable file for {start:.1f}-{end:.1f}s.")
     return out_path
 
 
+class _UrlStore:
+    """Holds the current (video, audio) stream URLs and refreshes them on
+    demand. YouTube's signed stream URLs go stale (ffmpeg gets 403
+    Forbidden) if too much time passes between resolving them and using
+    them, or if the network address changes, so they are resolved fresh
+    immediately before the range fetch and refreshed on a 403."""
+
+    def __init__(self, url: str):
+        self._url = url
+        self._lock = threading.Lock()
+        self.video_url, self.audio_url = get_stream_urls(url)
+
+    def refresh(self) -> None:
+        with self._lock:
+            self.video_url, self.audio_url = get_stream_urls(self._url)
+
+    def pair(self) -> Tuple[str, str]:
+        with self._lock:
+            return self.video_url, self.audio_url
+
+
 def fetch_ranges_parallel(
-    video_url: str,
-    audio_url: str,
+    url: str,
     moments: List[Dict[str, Any]],
     job_id: str,
     workers: int = 3,
 ) -> List[Path]:
-    """Fetch the chosen ranges in parallel (one worker per clip)."""
+    """Fetch the chosen ranges in parallel (one worker per clip).
+
+    Stream URLs are resolved fresh here, immediately before fetching —
+    never reuse URLs resolved minutes earlier (e.g. during subtitle
+    fetching), because YouTube rejects stale signed URLs with 403. If a
+    range fetch still gets a 403, the URLs are refreshed once and that
+    range is retried."""
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+    store = _UrlStore(url)
 
     def _one(m: Dict[str, Any]) -> Path:
         out = DOWNLOADS_DIR / f"{job_id}_range{m['clip_index']}.mp4"
-        return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out)
+        video_url, audio_url = store.pair()
+        try:
+            return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out)
+        except RuntimeError as e:
+            if "403" in str(e) or "Forbidden" in str(e):
+                store.refresh()
+                video_url, audio_url = store.pair()
+                return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out)
+            raise
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_one, moments))

@@ -55,10 +55,13 @@ class InputManager:
     def retrieve_youtube_media(url: str, job_id: str, progress_callback=None) -> Tuple[Path, Dict[str, Any]]:
         """Backwards-compatible entry point, now no-download.
 
-        Returns (vtt_path, metadata) instead of a downloaded video file:
-        callers must use the stream URLs from fetch_youtube_nodownload and
-        fetch only the ranges they need. Kept so existing call sites keep
-        working; the full-download implementation has been removed.
+        Returns (vtt_path, metadata) instead of a downloaded video file.
+        NOTE: the stream URLs from fetch_youtube_nodownload are only a
+        snapshot — signed YouTube URLs go stale, so the range fetch
+        resolves fresh URLs itself immediately before fetching (see
+        nodownload.fetch_ranges_parallel). Do not reuse old URLs for ranges.
+        Kept so existing call sites keep working; the full-download
+        implementation has been removed.
         """
         result = InputManager.fetch_youtube_nodownload(url, job_id)
         if progress_callback:

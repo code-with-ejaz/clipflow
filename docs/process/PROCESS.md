@@ -194,6 +194,19 @@ frontend (`frontend/dist`) has zero hits.
   0.0.32, yt-dlp 2025.12.08); verified by PyPI metadata + a pip dry-run
   targeting Python 3.10 + a clean venv install. The same pins work on
   Python 3.11+ too.
+- **Range fetch 403 on the first real user job (fixed 2026-11-28):** the
+  job got past install and subtitle fetching, then ffmpeg failed to open
+  the stream with "Server returned 403 Forbidden". Cause: the signed
+  stream URLs were resolved in stage 1 (with the subtitles) and only used
+  minutes later in stage 3 — YouTube's signed URLs go stale. Fix:
+  `fetch_ranges_parallel` now resolves fresh URLs immediately before
+  fetching, and if a range still gets a 403 it refreshes the URLs once
+  and retries that range. Error messages no longer print the signed URL.
+  Verified with a local test (stale URL forced to 403, refresh + retry
+  produced the correct 14s range file). Note: the live YouTube re-test
+  could not run from this server at fix time — this VM's egress IP was
+  bot-gated by YouTube ("Sign in to confirm you're not a bot"), a known
+  intermittent issue unrelated to the fix.
 
 ---
 

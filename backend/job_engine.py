@@ -167,7 +167,7 @@ class JobEngine:
         report_progress(35.0, f"Fetching {len(moments)} clip ranges from stream (no full download)...")
         t0 = time.monotonic()
         range_files = nodownload.fetch_ranges_parallel(
-            fetched["video_url"], fetched["audio_url"], moments, job_id, workers=3
+            url, moments, job_id, workers=3
         )
         timings["range_fetch_s"] = round(time.monotonic() - t0, 2)
         total_range_mb = sum(p.stat().st_size for p in range_files) / 1e6
