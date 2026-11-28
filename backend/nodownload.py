@@ -10,8 +10,10 @@ for transcription: if no captions exist, that is a clear error.
 """
 
 import html
+import http.server
 import json
 import re
+import socketserver
 import subprocess
 import threading
 import time
@@ -582,6 +584,206 @@ def fetch_range_fragments(
     return out_path
 
 
+def _probe_remote_size(url: str, headers: Optional[Dict[str, str]]) -> Tuple[int, str]:
+    """Learn a remote file's total size (and content type) with a 1-byte
+    Range probe, so the proxy can advertise a correct Content-Length
+    without downloading anything. Never puts the URL in the error."""
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+    hdrs["Range"] = "bytes=0-0"
+    req = urllib.request.Request(url, headers=hdrs, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            ctype = resp.headers.get("Content-Type", "video/mp4")
+            crange = resp.headers.get("Content-Range", "")
+            if "/" in crange:
+                return int(crange.rsplit("/", 1)[1]), ctype
+            length = resp.headers.get("Content-Length")
+            if length:
+                return int(length), ctype
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+    # Fallback: a HEAD request for Content-Length.
+    req = urllib.request.Request(url, headers={k: v for k, v in hdrs.items() if k != "Range"}, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            length = resp.headers.get("Content-Length")
+            if length:
+                return int(length), resp.headers.get("Content-Type", "video/mp4")
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        pass
+    raise RuntimeError("could not learn the remote file size (no Content-Length)")
+
+
+class _RangeProxyHandler(http.server.BaseHTTPRequestHandler):
+    """Serves one remote stream URL from localhost. ffmpeg connects here
+    (always reachable), and this handler fetches from YouTube with plain
+    Python urllib — the same HTTP stack yt-dlp uses — forwarding ffmpeg's
+    Range requests. Only the bytes ffmpeg actually reads are transferred;
+    the handler stops the moment ffmpeg closes the connection.
+    (self.server is the ThreadingTCPServer holding .routes and
+    .bytes_served.)"""
+
+    def log_message(self, *args):
+        pass
+
+    def _route(self) -> Optional[Dict[str, Any]]:
+        path = urllib.parse.urlparse(self.path).path
+        return self.server.routes.get(path)
+
+    def do_HEAD(self):
+        route = self._route()
+        if route is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", route["content_type"])
+        self.send_header("Content-Length", str(route["filesize"]))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):
+        route = self._route()
+        if route is None:
+            self.send_error(404)
+            return
+        range_hdr = self.headers.get("Range")
+        hdrs = dict(route["headers"] or {})
+        hdrs.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        if range_hdr:
+            hdrs["Range"] = range_hdr
+        req = urllib.request.Request(route["url"], headers=hdrs, method="GET")
+        try:
+            resp = urllib.request.urlopen(req, timeout=120)
+        except urllib.error.HTTPError as e:
+            # Forward the upstream error status (e.g. 403) as-is.
+            body = b""
+            try:
+                body = e.read()
+            except Exception:
+                pass
+            self.send_response(e.code)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            self.send_error(502, f"upstream fetch failed: {e}")
+            return
+        try:
+            status = resp.status
+            self.send_response(status)
+            self.send_header("Content-Type", resp.headers.get("Content-Type", route["content_type"]))
+            if status == 206:
+                self.send_header("Content-Range", resp.headers.get("Content-Range", ""))
+                self.send_header("Content-Length", resp.headers.get("Content-Length", "0"))
+            else:
+                # Plain GET: advertise the full size, stream lazily and
+                # stop as soon as ffmpeg disconnects.
+                self.send_header("Content-Length", str(route["filesize"]))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.server.bytes_served += len(chunk)
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    break
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+
+class _RangeProxy:
+    """A tiny localhost HTTP server that re-serves remote stream URLs.
+    Used only as a fetch transport: ffmpeg talks to localhost (which it
+    can always open), and the proxy fetches from YouTube with urllib."""
+
+    def __init__(self, routes: Dict[str, Dict[str, Any]]):
+        self.routes = routes
+        for route in routes.values():
+            size, ctype = _probe_remote_size(route["url"], route.get("headers"))
+            route["filesize"] = size
+            route["content_type"] = ctype
+        self._httpd = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _RangeProxyHandler)
+        self._httpd.daemon_threads = True
+        self._httpd.routes = routes  # type: ignore
+        self._httpd.bytes_served = 0  # type: ignore
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self.port = self._httpd.server_address[1]
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        return False
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    @property
+    def served(self) -> int:
+        # Bytes the handler actually read from upstream.
+        return self._httpd.bytes_served  # type: ignore
+
+
+def fetch_range_proxy(
+    video_url: str,
+    audio_url: str,
+    start: float,
+    end: float,
+    out_path: Path,
+    pad: float = 2.0,
+    headers: Optional[Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]]]] = None,
+) -> Path:
+    """Fetch ONLY [start, end] (+pad) by letting ffmpeg read the streams
+    through a localhost proxy. ffmpeg opens localhost (never 403), and
+    the proxy fetches the real bytes from YouTube with urllib — the same
+    HTTP stack yt-dlp itself uses, with the format's headers. Only the
+    bytes ffmpeg reads (header + the range) cross the network."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dur = end - start
+    fetch_start = max(start - pad, 0.0)
+    video_headers, audio_headers = headers or (None, None)
+    routes = {
+        "/video": {"url": video_url, "headers": video_headers},
+        "/audio": {"url": audio_url, "headers": audio_headers},
+    }
+    with _RangeProxy(routes) as proxy:
+        cmd = [
+            settings.ffmpeg_binary, "-y", "-v", "error",
+            # Keep probing small: the header (moov) is ~100 KB, and a
+            # 5 MB default probe per input would pull megabytes ffmpeg
+            # never uses from a multi-gigabyte file.
+            "-probesize", "1048576", "-analyzeduration", "1000000",
+            "-ss", f"{fetch_start:.2f}", "-i", proxy.url("/video"),
+            "-ss", f"{fetch_start:.2f}", "-i", proxy.url("/audio"),
+            "-t", f"{dur + 2 * pad:.2f}",
+            "-map", "0:v", "-map", "1:a",
+            "-c", "copy", str(out_path),
+        ]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(
+                f"Proxy range fetch failed for {start:.1f}-{end:.1f}s: {_clean_stderr(r.stderr)}"
+            )
+    if not out_path.exists() or out_path.stat().st_size < 1000:
+        raise RuntimeError(f"Proxy range fetch produced no usable file for {start:.1f}-{end:.1f}s.")
+    return out_path
+
+
 class _UrlStore:
     """Holds the current (video, audio) stream URLs and format dicts and
     refreshes them on demand. YouTube's signed stream URLs go stale
@@ -625,8 +827,9 @@ def fetch_ranges_parallel(
     fetching), because YouTube rejects stale signed URLs with 403. If a
     range fetch still gets a 403, the URLs are refreshed once and that
     range is retried; if ffmpeg still cannot open them, the range is
-    fetched as DASH fragments through yt-dlp's own HTTP stack instead
-    (plain GETs, same headers as yt-dlp's download)."""
+    fetched as DASH fragments through yt-dlp's own HTTP stack instead;
+    as a last resort ffmpeg reads the streams through a localhost proxy
+    that fetches the bytes with urllib (yt-dlp's HTTP stack)."""
     DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
     store = _UrlStore(url)
 
@@ -648,24 +851,30 @@ def fetch_ranges_parallel(
                 return fetch_range(video_url, audio_url, m["start_time"], m["end_time"], out, headers=headers)
             except RuntimeError as e2:
                 # ffmpeg still cannot open the stream (403 or anything
-                # else): fetch the DASH fragments through yt-dlp's own
-                # HTTP stack instead — a different fetch method, so it
-                # can succeed where ffmpeg's HTTP client cannot. Use the
-                # fragment-capable (manifest-derived) formats when there
-                # are any; the direct-URL formats usually carry no
-                # fragments at all.
+                # else): try the DASH fragments through yt-dlp's own
+                # HTTP stack, then a localhost proxy that fetches the
+                # bytes with urllib while ffmpeg reads from localhost.
+                # Use the fragment-capable (manifest-derived) formats
+                # when there are any; the direct-URL formats usually
+                # carry no fragments at all.
                 vf, af = store.frag_formats()
                 try:
                     return fetch_range_fragments(
                         vf or video_fmt, af or audio_fmt,
                         m["start_time"], m["end_time"], out)
                 except RuntimeError as e3:
-                    raise RuntimeError(
-                        f"Range fetch failed for {m['start_time']:.1f}-{m['end_time']:.1f}s: "
-                        "YouTube refused the stream (403) even after refreshing the links, "
-                        f"and the fragment download also failed ({e3}). "
-                        "Check the video is public and playable, then retry the job."
-                    ) from e3
+                    try:
+                        return fetch_range_proxy(
+                            video_url, audio_url,
+                            m["start_time"], m["end_time"], out, headers=headers)
+                    except RuntimeError as e4:
+                        raise RuntimeError(
+                            f"Range fetch failed for {m['start_time']:.1f}-{m['end_time']:.1f}s: "
+                            "YouTube refused the stream (403) even after refreshing the links, "
+                            f"the fragment download failed ({e3}), and the proxy fetch failed ({e4}). "
+                            "YouTube is blocking video downloads from this network right now — "
+                            "try a VPN or a different network, then retry the job."
+                        ) from e4
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_one, moments))

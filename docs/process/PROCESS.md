@@ -230,6 +230,18 @@ frontend (`frontend/dist`) has zero hits.
   timed DASH fragments, instead of assuming the direct-URL format has
   them. Verified with a synthetic formats list (no network) plus the
   local DASH end-to-end test.
+- **Still 403 + 'No DASH fragments' on the user's machine (fixed
+  2026-11-28):** the user's video evidently has no manifest-derived
+  formats at all, so the fragment fallback had nothing to fetch. New
+  last-resort fallback: a localhost proxy — ffmpeg reads the streams
+  from `http://127.0.0.1:<port>/video|audio` (always reachable), and the
+  proxy fetches the bytes from YouTube with plain urllib, the same HTTP
+  stack yt-dlp itself uses, forwarding ffmpeg's Range requests, so only
+  the header + the requested range cross the network (small probe
+  limit, ~2x the range size in tests). Verified end-to-end with a test
+  server that returns 403 only to ffmpeg's own user-agent: both ffmpeg
+  attempts fail, the fragment fallback fails, and the proxy fetch
+  produces the correct range file.
 
 ---
 
