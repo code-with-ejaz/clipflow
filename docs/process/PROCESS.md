@@ -140,7 +140,7 @@ bottom-right or bottom-left, captions are lifted to MarginV 760 — above the
 PiP entirely. Top and side PiP positions keep MarginV 420.
 
 The job was then re-run end to end with the fix (job_6fd486aed9) and the
-frames re-checked. See `clip2-frame-v2-fixed.png`.
+frames re-checked in the re-run (the fixed frame was verified on screen, but no `clip2-frame-v2-fixed.png` screenshot was saved — the before image is `clip2-frame-v1-caption-bug.png`).
 
 ---
 
@@ -263,6 +263,16 @@ frontend (`frontend/dist`) has zero hits.
   `[cookies]` line in the server log saying which source it used, or
   that none was found, so a silent fallback is visible. The final error
   now points at that log line and the cookies.txt step.
+- **Roman Urdu/Hindi captions (added 2026-11-29):** new
+  `backend/romanize.py` transliterates Devanagari auto-captions to plain
+  Roman Hinglish (bhai naa baatcheet, oye, stok) with schwa deletion,
+  nukta Urdu sounds (q/kh/gh/z/f) and vowel glides/contractions, so
+  captions read in Roman script, not Devanagari or Urdu script. Also:
+  `CLIPFLOW_PLAYER_CLIENT` env var forces one YouTube player client
+  (android bypasses the bot check on some networks), and
+  `get_stream_urls` now falls back to a progressive combined format
+  (e.g. itag 18, 360p) when a client offers no separate video/audio
+  streams.
 
 ---
 
@@ -285,7 +295,7 @@ License: Apache License 2.0 — see `LICENSE`.
 | `ui-home.png` | ClipFlow home screen (headless-Chromium screenshot) |
 | `clip1-frame-v1.png` | Clip 1 frame check — PiP bottom-right, caption OK |
 | `clip2-frame-v1-caption-bug.png` | Clip 2 frame check — caption hidden behind PiP (bug found) |
-| `clip2-frame-v2-fixed.png` | Clip 2 after the caption fix — re-checked |
+| `clip2-frame-v1-caption-bug.png` | Clip 2 before the caption fix — caption hidden behind PiP (no fixed-frame screenshot was saved; the fix was verified in the re-run) |
 | `clip3-frame-v1.png` | Clip 3 frame check — PiP + caption OK |
 | `data-comparison.png` | Chart: 1,284 MB vs 111 MB downloaded |
 | `terminal-log.txt` | Server status, job JSON with timings, branding grep |

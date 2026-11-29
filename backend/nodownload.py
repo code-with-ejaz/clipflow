@@ -94,8 +94,14 @@ def _ydl_opts(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     is available (fixes anonymous 403s on media). A cookies.txt file
     wins over the browser store, because the browser store cannot always
     be read. Prints which source is used so it is visible in the server
-    log; when neither is available yt-dlp runs anonymous as before."""
+    log; when neither is available yt-dlp runs anonymous as before.
+    CLIPFLOW_PLAYER_CLIENT forces one YouTube player client (e.g.
+    android) when the default clients are bot-gated on this network."""
     opts = dict(BASE_YDL_OPTS)
+    import os
+    client = os.environ.get("CLIPFLOW_PLAYER_CLIENT")
+    if client:
+        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
     cfile = _cookies_file()
     if cfile:
         opts["cookiefile"] = cfile
@@ -423,6 +429,19 @@ def get_stream_urls(url: str) -> Dict[str, Any]:
                     video_fmt = fmt
                 if fmt.get("acodec") not in (None, "none") and not audio_fmt:
                     audio_fmt = fmt
+        if not video_fmt or not audio_fmt:
+            # Last resort: a progressive (combined video+audio) format,
+            # e.g. itag 18, the only stream some clients offer. Use the
+            # same URL for both inputs; ffmpeg opens it twice.
+            combined = [f for f in formats
+                        if f.get("vcodec") not in (None, "none")
+                        and f.get("acodec") not in (None, "none")]
+            combined.sort(key=lambda f: (-(f.get("height") or 0),))
+            if combined:
+                if not video_fmt:
+                    video_fmt = combined[0]
+                if not audio_fmt:
+                    audio_fmt = combined[0]
         if not video_fmt:
             raise RuntimeError("Could not resolve a video stream URL for this video.")
         if not audio_fmt:
